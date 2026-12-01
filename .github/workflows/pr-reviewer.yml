@@ -1,0 +1,242 @@
+name: Harbook Bot - PR Reviewer
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  checks: write
+
+jobs:
+  review:
+    name: "🤖 Review Pull Request"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Generate Harbook Bot Token
+        id: generate-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.HARBOOK_APP_ID }}
+          private-key: ${{ secrets.HARBOOK_APP_PRIVATE_KEY }}
+        continue-on-error: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Tools
+        run: |
+          pip install ruff pytest mypy safety
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      # ========================================
+      # Code Quality Checks
+      # ========================================
+      - name: Run Ruff Linter
+        id: ruff-check
+        run: |
+          if ruff check . --output-format=json > ruff-results.json 2>&1; then
+            echo "status=pass" >> $GITHUB_OUTPUT
+            echo "issues=0" >> $GITHUB_OUTPUT
+          else
+            echo "status=fail" >> $GITHUB_OUTPUT
+            ISSUES=$(cat ruff-results.json | jq 'length' 2>/dev/null || echo "unknown")
+            echo "issues=$ISSUES" >> $GITHUB_OUTPUT
+          fi
+        continue-on-error: true
+
+      - name: Run Ruff Format Check
+        id: ruff-format
+        run: |
+          if ruff format --check . > format-results.txt 2>&1; then
+            echo "status=pass" >> $GITHUB_OUTPUT
+          else
+            echo "status=fail" >> $GITHUB_OUTPUT
+          fi
+        continue-on-error: true
+
+      # ========================================
+      # Test Execution
+      # ========================================
+      - name: Run Tests
+        id: pytest
+        run: |
+          if [ -d "tests" ]; then
+            if PYTHONPATH=. pytest -v tests/ --tb=short > test-results.txt 2>&1; then
+              echo "status=pass" >> $GITHUB_OUTPUT
+              PASSED=$(grep -oP '\d+(?= passed)' test-results.txt | head -1 || echo "0")
+              FAILED=$(grep -oP '\d+(?= failed)' test-results.txt | head -1 || echo "0")
+              echo "passed=$PASSED" >> $GITHUB_OUTPUT
+              echo "failed=$FAILED" >> $GITHUB_OUTPUT
+            else
+              echo "status=fail" >> $GITHUB_OUTPUT
+              PASSED=$(grep -oP '\d+(?= passed)' test-results.txt | head -1 || echo "0")
+              FAILED=$(grep -oP '\d+(?= failed)' test-results.txt | head -1 || echo "0")
+              echo "passed=$PASSED" >> $GITHUB_OUTPUT
+              echo "failed=$FAILED" >> $GITHUB_OUTPUT
+            fi
+          else
+            echo "status=skip" >> $GITHUB_OUTPUT
+          fi
+        continue-on-error: true
+
+      # ========================================
+      # Security Scan
+      # ========================================
+      - name: Run Trivy Scan
+        id: trivy
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret
+          severity: HIGH,CRITICAL
+          exit-code: "0"
+          format: json
+          output: trivy-results.json
+        continue-on-error: true
+
+      - name: Count Trivy Findings
+        id: trivy-count
+        run: |
+          if [ -f trivy-results.json ]; then
+            VULNS=$(jq '[.Results[]?.Vulnerabilities // [] | length] | add // 0' trivy-results.json 2>/dev/null || echo "0")
+            SECRETS=$(jq '[.Results[]?.Secrets // [] | length] | add // 0' trivy-results.json 2>/dev/null || echo "0")
+            echo "vulns=$VULNS" >> $GITHUB_OUTPUT
+            echo "secrets=$SECRETS" >> $GITHUB_OUTPUT
+          else
+            echo "vulns=0" >> $GITHUB_OUTPUT
+            echo "secrets=0" >> $GITHUB_OUTPUT
+          fi
+
+      # ========================================
+      # Build Review Comment
+      # ========================================
+      - name: Build Review Comment
+        id: review-comment
+        run: |
+          COMMENT="## 🤖 Harbook Bot - Pull Request Review\n\n"
+          COMMENT+="**Repository:** ${{ github.repository }}\n"
+          COMMENT+="**PR:** #${{ github.event.pull_request.number }}\n"
+          COMMENT+="**Author:** @${{ github.event.pull_request.user.login }}\n\n"
+          COMMENT+="---\n\n"
+          COMMENT+="### 📊 Summary\n\n"
+          COMMENT+="| Check | Status | Details |\n"
+          COMMENT+="|-------|--------|----------|\n"
+
+          # Ruff Linting
+          if [ "${{ steps.ruff-check.outputs.status }}" == "pass" ]; then
+            COMMENT+="| 🔍 Code Quality (Ruff) | ✅ Pass | No issues found |\n"
+          else
+            COMMENT+="| 🔍 Code Quality (Ruff) | ❌ Fail | ${{ steps.ruff-check.outputs.issues }} issues |\n"
+          fi
+
+          # Ruff Format
+          if [ "${{ steps.ruff-format.outputs.status }}" == "pass" ]; then
+            COMMENT+="| 🎨 Code Formatting | ✅ Pass | Properly formatted |\n"
+          else
+            COMMENT+="| 🎨 Code Formatting | ❌ Fail | Needs formatting |\n"
+          fi
+
+          # Tests
+          if [ "${{ steps.pytest.outputs.status }}" == "pass" ]; then
+            COMMENT+="| 🧪 Tests | ✅ Pass | ${{ steps.pytest.outputs.passed }} passed |\n"
+          elif [ "${{ steps.pytest.outputs.status }}" == "fail" ]; then
+            COMMENT+="| 🧪 Tests | ❌ Fail | ${{ steps.pytest.outputs.failed }} failed |\n"
+          else
+            COMMENT+="| 🧪 Tests | ⏭️ Skip | No tests directory |\n"
+          fi
+
+          # Security
+          VULNS="${{ steps.trivy-count.outputs.vulns }}"
+          SECRETS="${{ steps.trivy-count.outputs.secrets }}"
+          if [ "$VULNS" == "0" ] && [ "$SECRETS" == "0" ]; then
+            COMMENT+="| 🔒 Security | ✅ Pass | No critical issues |\n"
+          else
+            COMMENT+="| 🔒 Security | ⚠️ Warning | $VULNS vulnerabilities, $SECRETS secrets |\n"
+          fi
+
+          COMMENT+="\n---\n\n"
+
+          # Overall verdict
+          OVERALL="approve"
+          if [ "${{ steps.ruff-check.outputs.status }}" == "fail" ] || \
+             [ "${{ steps.ruff-format.outputs.status }}" == "fail" ] || \
+             [ "${{ steps.pytest.outputs.status }}" == "fail" ] || \
+             [ "$VULNS" != "0" ] || [ "$SECRETS" != "0" ]; then
+            OVERALL="request_changes"
+            COMMENT+="### ❌ Review: Request Changes\n\n"
+            COMMENT+="Please address the issues above before merging.\n\n"
+          else
+            COMMENT+="### ✅ Review: Approved\n\n"
+            COMMENT+="All checks passed! Ready for merge.\n\n"
+          fi
+
+          COMMENT+="---\n"
+          COMMENT+="*Automated review by [Harbook Bot](https://github.com/Harbook/Harbook-Bot)*"
+
+          # Save comment (escape newlines for GitHub output)
+          echo "comment<<EOF" >> $GITHUB_OUTPUT
+          echo -e "$COMMENT" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+          echo "verdict=$OVERALL" >> $GITHUB_OUTPUT
+
+      # ========================================
+      # Post Review
+      # ========================================
+      - name: Post Review Comment
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ steps.generate-token.outputs.token || secrets.GITHUB_TOKEN }}
+          script: |
+            const comment = `${{ steps.review-comment.outputs.comment }}`;
+            const verdict = `${{ steps.review-comment.outputs.verdict }}`;
+
+            // Post comment
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: comment
+            });
+
+            // Submit review with verdict
+            const event = verdict === 'approve' ? 'APPROVE' : 'REQUEST_CHANGES';
+            await github.rest.pulls.createReview({
+              pull_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              event: event,
+              body: `Automated review by Harbook Bot`
+            });
+
+      # ========================================
+      # Add Labels
+      # ========================================
+      - name: Add Review Labels
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ steps.generate-token.outputs.token || secrets.GITHUB_TOKEN }}
+          script: |
+            const verdict = `${{ steps.review-comment.outputs.verdict }}`;
+            const labels = verdict === 'approve' 
+              ? ['bot-approved', 'ready-to-merge']
+              : ['bot-changes-requested'];
+            
+            await github.rest.issues.addLabels({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              labels: labels
+            });

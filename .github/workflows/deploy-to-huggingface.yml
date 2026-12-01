@@ -1,3 +1,4 @@
+
 name: Deploy PDF Service to Hugging Face
 
 on:
@@ -20,59 +21,136 @@ jobs:
   deploy:
     name: Deploy to Hugging Face Space
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_branch == 'main'
 
     steps:
+      # ==========================================
+      # 1. Checkout the tested commit
+      # ==========================================
       - name: Checkout tested commit
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
 
+      # ==========================================
+      # 2. Validate required files
+      # ==========================================
       - name: Validate required files
+        shell: bash
         run: |
-          test -f app.py
-          test -f Dockerfile
-          test -f requirements.txt
-          test -f README.md
+          set -euo pipefail
 
+          for file in app.py Dockerfile requirements.txt README.md; do
+            if [ ! -f "$file" ]; then
+              echo "::error::Required file missing: $file"
+              exit 1
+            fi
+          done
+
+          echo "All required files are present."
+
+      # ==========================================
+      # 3. Install Git LFS
+      # ==========================================
       - name: Install Git LFS
         run: |
           git lfs install
 
+      # ==========================================
+      # 4. Clone Hugging Face Space
+      # ==========================================
       - name: Clone Hugging Face Space
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        shell: bash
         run: |
+          set -euo pipefail
+
+          if [ -z "$HF_TOKEN" ]; then
+            echo "::error::HF_TOKEN secret is missing."
+            exit 1
+          fi
+
           git clone \
             "https://user:${HF_TOKEN}@huggingface.co/spaces/MGZON/Veltrix" \
             hf-space
 
+      # ==========================================
+      # 5. Sync PDF Service files
+      # ==========================================
       - name: Sync PDF Service files
+        shell: bash
         run: |
+          set -euo pipefail
+
           cp app.py hf-space/app.py
           cp Dockerfile hf-space/Dockerfile
           cp requirements.txt hf-space/requirements.txt
           cp README.md hf-space/README.md
 
+          echo "Files synchronized successfully."
+
+      # ==========================================
+      # 6. Commit and push to Hugging Face
+      # ==========================================
       - name: Commit and push to Hugging Face
         working-directory: hf-space
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        shell: bash
         run: |
+          set -euo pipefail
+
           git config user.name "Harbook GitHub Actions"
           git config user.email "actions@github.com"
 
+          # Configure authenticated remote
+          git remote set-url origin \
+            "https://user:${HF_TOKEN}@huggingface.co/spaces/MGZON/Veltrix"
+
+          # Stage deployment files
           git add app.py Dockerfile requirements.txt README.md
 
+          # Skip deployment if nothing changed
           if git diff --cached --quiet; then
             echo "No changes to deploy."
             exit 0
           fi
 
+          # Create deployment commit
           git commit -m "Deploy from Harbook/PdfService"
 
-          git -c "http.extraheader=AUTHORIZATION: Bearer ${HF_TOKEN}" \
-            push origin HEAD:main
+          # Push deployment to Hugging Face
+          git push origin HEAD:main
+
+          echo "Deployment pushed successfully."
+
+      # ==========================================
+      # 7. Deployment summary
+      # ==========================================
+      - name: Deployment Summary
+        if: success()
+        run: |
+          echo "## Hugging Face Deployment" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Repository:** MGZON/Veltrix" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Source:** Harbook/PdfService" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Branch:** main" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Status:** Successfully deployed" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "[Open Hugging Face Space](https://huggingface.co/spaces/MGZON/Veltrix)" >> "$GITHUB_STEP_SUMMARY"
+
+      # ==========================================
+      # 8. Failure summary
+      # ==========================================
+      - name: Deployment Failure Summary
+        if: failure()
+        run: |
+          echo "## Hugging Face Deployment Failed" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Check the failed step above for details." >> "$GITHUB_STEP_SUMMARY"

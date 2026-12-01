@@ -10,16 +10,21 @@
 name: Harbook Bot - CI & Auto Fix
 
 on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
   pull_request:
     branches:
       - main
       - develop
       - "release/**"
+
   push:
     branches:
       - main
       - develop
       - "release/**"
+
   workflow_dispatch:
     inputs:
       force-fix:
