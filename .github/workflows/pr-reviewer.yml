@@ -196,7 +196,7 @@ jobs:
       # Post Review
       # ========================================
       - name: Post Review Comment
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           github-token: ${{ steps.generate-token.outputs.token || secrets.GITHUB_TOKEN }}
           script: |
@@ -225,7 +225,7 @@ jobs:
       # Add Labels
       # ========================================
       - name: Add Review Labels
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         with:
           github-token: ${{ steps.generate-token.outputs.token || secrets.GITHUB_TOKEN }}
           script: |
